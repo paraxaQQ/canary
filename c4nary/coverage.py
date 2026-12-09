@@ -10,6 +10,7 @@ from .vocab import Vocab, resolve_vocab
 if TYPE_CHECKING:
     from .parser import GGUFModel
     from .report import Finding
+    from .template_file import TemplateFile
 
 
 SurfaceState = Literal["examined", "absent", "skipped", "unparseable", "partial"]
@@ -18,6 +19,7 @@ _NOTE_SURFACES = (
     "structure", "manifest", "tokenizer.deep", "bundle", "repo.links",
     # Repo-only summaries: the GGUF path keeps its historical stderr exactly.
     "chat_templates", "tokenizer", "metadata", "tensor_map.consistency",
+    "template.encoding",
     # Modelfile details: silence would imply the referenced model was audited.
     "ollama.instructions", "ollama.from", "ollama.parameters", "ollama.system",
     "ollama.messages", "ollama.requires", "ollama.capability",
@@ -65,6 +67,7 @@ class Coverage:
         by_id = {surface.id: surface for surface in self.surfaces}
         repo_mode = "repo.source" in by_id
         ollama_mode = "ollama.source" in by_id
+        template_mode = "template.source" in by_id
         notes: list[str] = []
         for surface_id in _NOTE_SURFACES:
             surface = by_id.get(surface_id)
@@ -78,11 +81,13 @@ class Coverage:
                     continue
             if surface_id == "repo.links" and surface.state == "examined":
                 continue
+            if surface_id == "template.encoding" and surface.state == "examined":
+                continue
             if surface_id in _REPO_SUMMARY_SURFACES:
-                if ollama_mode:
-                    # Only the template summary is meaningful for a Modelfile;
-                    # metadata/tokenizer are structurally absent and one note
-                    # would repeat what the human header already says.
+                if ollama_mode or template_mode:
+                    # Only the template summary is meaningful for a Modelfile or
+                    # a standalone template; metadata/tokenizer are structurally
+                    # absent and one note would repeat the human header.
                     if surface_id != "chat_templates" or surface.state == "examined":
                         continue
                 elif not repo_mode or surface.state == "examined":
@@ -504,6 +509,116 @@ def build_ollama_coverage(
     ])
 
 
+def build_template_coverage(
+    template_file: "TemplateFile",
+    *,
+    template_findings: Iterable["Finding"],
+    baseline_requested: bool = False,
+    suppressed_count: int = 0,
+    policy_requested: bool = False,
+    retiered_count: int = 0,
+) -> Coverage:
+    """Coverage manifest for a standalone Jinja template target."""
+    findings = list(template_findings)
+    parse_failures = sum(finding.rule_id == "TPL000" for finding in findings)
+    vetted = any(finding.rule_id == "TPL100" for finding in findings)
+
+    if not template_file.source.strip():
+        template_surface = Surface(
+            "chat_templates",
+            "partial",
+            "the template file is empty or whitespace-only; no template text "
+            "was examined.",
+        )
+    elif parse_failures:
+        template_surface = Surface(
+            "chat_templates",
+            "unparseable",
+            "the Jinja2 template failed to parse; TPL000 was emitted and only "
+            "text-level checks ran.",
+        )
+    elif vetted:
+        template_surface = Surface(
+            "chat_templates",
+            "skipped",
+            "the normalized template matches a vetted known-good reference; "
+            "content rules were skipped.",
+        )
+    else:
+        template_surface = Surface(
+            "chat_templates",
+            "examined",
+            "the Jinja2 template parsed and all applicable TPL rules ran.",
+        )
+
+    source_reason = (
+        f"standalone Jinja template {template_file.display} was read: "
+        f"{len(template_file.source)} character(s). Only this file was scanned; "
+        f"named variants stored in a GGUF are not visible."
+    )
+    encoding_surfaces: list[Surface] = []
+    if template_file.invalid_utf8:
+        reason = (
+            "Invalid UTF-8 bytes were replaced with U+FFFD before analysis; "
+            "the affected text was not audited byte-for-byte."
+        )
+        source_reason += " " + reason
+        encoding_surfaces.append(
+            Surface("template.encoding", "partial", reason))
+
+    baseline_surface = Surface(
+        "baseline",
+        "examined" if baseline_requested else "absent",
+        (
+            f"the supplied baseline suppressed {suppressed_count} finding(s); "
+            "all suppressed findings remain in the report."
+            if baseline_requested
+            else "no suppression baseline was supplied."
+        ),
+    )
+    policy_surface = Surface(
+        "policy",
+        "examined" if policy_requested else "absent",
+        (
+            f"the supplied policy re-tiered {retiered_count} finding(s) from their "
+            "registered severity."
+            if policy_requested
+            else "no severity policy was supplied; registered severities applied."
+        ),
+    )
+
+    return Coverage.from_surfaces([
+        Surface("template.source", "examined", source_reason),
+        template_surface,
+        *encoding_surfaces,
+        Surface(
+            "metadata",
+            "absent",
+            "a standalone Jinja template has no GGUF metadata; MET001-MET016 were "
+            "not applicable.",
+        ),
+        Surface(
+            "tokenizer",
+            "absent",
+            "a standalone Jinja template has no tokenizer surface; TOK001-TOK015 "
+            "were not applicable.",
+        ),
+        Surface(
+            "structure",
+            "absent",
+            "a standalone Jinja template has no GGUF container; STR001-STR008 were "
+            "not applicable.",
+        ),
+        Surface(
+            "manifest",
+            "absent",
+            "manifest comparison is not supported for a standalone Jinja template.",
+        ),
+        baseline_surface,
+        policy_surface,
+    ])
+
+
 def _repo_links_surface(links) -> Surface:
     refused = sorted(links, key=lambda link: (link.name, link.target, link.kind))
     if not refused:
@@ -624,6 +739,7 @@ def build_repo_coverage(
     """Coverage manifest for a repository target, local or remote."""
     template_count = artifact.template_count
     parse_failures = sum(finding.rule_id == "TPL000" for finding in template_findings)
+    vetted = sum(finding.rule_id == "TPL100" for finding in template_findings)
     if artifact.template_source_refused:
         template_surface = Surface(
             "chat_templates",
@@ -650,6 +766,13 @@ def build_repo_coverage(
             "chat_templates",
             "absent",
             "no repository chat template source was present.",
+        )
+    elif parse_failures == 0 and vetted:
+        template_surface = Surface(
+            "chat_templates",
+            "skipped" if vetted >= template_count else "partial",
+            f"{vetted} of {template_count} repository chat template source(s) "
+            f"matched a vetted reference; content rules were skipped for those.",
         )
     elif parse_failures == 0:
         template_surface = Surface(

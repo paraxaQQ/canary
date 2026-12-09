@@ -254,7 +254,7 @@ def test_rmt_registers_no_fail_rule() -> None:
 
 
 def test_all_three_bundle_sinks_call_the_python_name_validator() -> None:
-    for relative in ("c4nary/cli.py", "c4nary/mcp_server.py", "c4nary/remote.py"):
+    for relative in ("c4nary/gguf_scan.py", "c4nary/repo.py", "c4nary/remote.py"):
         tree = ast.parse(Path(relative).read_text(encoding="utf-8"))
         calls = [
             node

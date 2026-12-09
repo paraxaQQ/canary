@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import jinja2
 from jinja2 import nodes
 
-from ..report import Finding
+from ..report import NO_COALESCE_RULES, Finding, coalesce_repeats
 
 if TYPE_CHECKING:
     from ..parser import GGUFModel
@@ -238,7 +238,7 @@ def analyze_template(source: str | None) -> list[Finding]:
             ))
 
     findings.extend(_text_checks(source, directive_shape))
-    return _dedupe(findings)
+    return coalesce_repeats(_dedupe(findings))
 
 
 def analyze_template_text(
@@ -796,7 +796,9 @@ def analyze_embedded_template(source: str) -> list[Finding]:
         ast = parse_template(source)
     except (jinja2.TemplateSyntaxError, RecursionError):
         return []
-    return _ast_checks(ast) + _behavioral_checks(ast) + _transport_checks(ast)
+    return coalesce_repeats(_dedupe(
+        _ast_checks(ast) + _behavioral_checks(ast) + _transport_checks(ast)
+    ))
 
 
 def embedded_template_unparseable(source: str) -> bool:
@@ -1557,14 +1559,26 @@ def _compare_literals(node: nodes.Compare) -> list[str]:
 
 
 def _dedupe(findings: list[Finding]) -> list[Finding]:
-    seen: set[tuple] = set()
+    # Key must match what the fingerprint distinguishes. TPL021 is excluded:
+    # its detail is constant and its subject names only the trigger, so distinct
+    # injected payloads at one trigger would collapse and one baseline entry
+    # could suppress the rest.
+    index_by_key: dict[tuple, int] = {}
     out: list[Finding] = []
     for f in findings:
-        # Must match what the fingerprint distinguishes. TPL021 carries a constant detail
-        # and puts the trigger literal only in subject, so without it two distinct
-        # content gates on one minified line collapse and the second is never emitted.
-        key = (f.rule_id, f.location, f.detail, f.subject)
-        if key not in seen:
-            seen.add(key)
+        if f.rule_id in NO_COALESCE_RULES:
             out.append(f)
+            continue
+        key = (f.rule_id, f.location, f.detail, f.subject)
+        previous = index_by_key.get(key)
+        if previous is None:
+            index_by_key[key] = len(out)
+            out.append(f)
+        else:
+            item = out[previous]
+            out[previous] = dataclasses.replace(
+                item,
+                occurrences=item.occurrences + 1,
+                last_line=item.last_line or item.line,
+            )
     return out

@@ -838,6 +838,7 @@ def scan_repo(
     )
     findings += analyze_repo_links(repo.links)
 
+    template_findings = list(findings)
     registered = [finding.severity for finding in findings]
     findings = apply_report_policy(findings, policy, baseline)
     suppressed_count = sum(finding.suppressed for finding in findings)
@@ -847,7 +848,7 @@ def scan_repo(
     artifact = repo.artifact()
     coverage = build_repo_coverage(
         artifact,
-        template_findings=findings,
+        template_findings=template_findings,
         deep_tokenizer=deep,
         bundle_surfaces=bundle_surfaces,
         baseline_requested=baseline_requested,

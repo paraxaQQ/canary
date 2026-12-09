@@ -479,3 +479,12 @@ def test_no_finding_shares_a_fingerprint_with_another_in_the_same_artifact() -> 
         ]
 
     assert collisions == []
+
+
+@pytest.mark.parametrize("loader", [load_policy, load_baseline])
+def test_sidecars_must_be_utf8_json(tmp_path: Path, loader) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b'{"fail_on": "fail"}\xff')
+
+    with pytest.raises(PolicyError, match="valid UTF-8 JSON"):
+        loader(bad)

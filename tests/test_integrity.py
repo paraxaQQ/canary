@@ -1,5 +1,6 @@
 """Integrity, manifest, and structural-diff tests."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from _ggufgen import write_gguf
 
 from c4nary import cli
 from c4nary.integrity import (
+    ManifestError,
     build_manifest,
     compare_manifest,
     diff_is_empty,
@@ -110,3 +112,42 @@ def test_no_command_mutates_its_input(tmp_path, capsys):
     capsys.readouterr()
 
     assert {p: sha256_file(p) for p in (first, second)} == digests
+
+
+def test_nonfinite_metadata_does_not_write_invalid_json(tmp_path):
+    p = write_gguf(tmp_path / "nan.gguf", {
+        "general.architecture": "llama",
+        "llama.v": float("nan"),
+    })
+    model = parse_gguf(p)
+    manifest = build_manifest(model, sha256_file(p))
+
+    assert "NaN" not in json.dumps(manifest)
+    assert "Infinity" not in json.dumps(manifest)
+    assert compare_manifest(model, sha256_file(p), manifest) == []
+
+
+def test_manifest_requires_file_sha256(tmp_path):
+    p = _model(tmp_path, "m.gguf", CHATML)
+    with pytest.raises(ManifestError, match="file_sha256"):
+        compare_manifest(parse_gguf(p), sha256_file(p), {})
+
+
+def test_manifest_rejects_wrong_shaped_sections(tmp_path):
+    p = _model(tmp_path, "m.gguf", CHATML)
+    model = parse_gguf(p)
+    with pytest.raises(ManifestError, match="metadata must be an object"):
+        compare_manifest(model, sha256_file(p), {
+            "file_sha256": "x", "metadata": "not-an-object",
+        })
+
+
+def test_cli_malformed_manifest_is_a_clean_error(tmp_path, capsys):
+    p = _model(tmp_path, "m.gguf", CHATML)
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"file_sha256": "x", "metadata": "nope"}', encoding="utf-8")
+
+    assert cli.main(["scan", str(p), "--manifest", str(bad)]) == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "metadata must be an object" in captured.err
+    assert "Traceback" not in captured.err

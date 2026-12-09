@@ -10,6 +10,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,10 @@ from .rules.registry import finding
 from .template_ast import template_sha256
 
 _CHUNK = 1024 * 1024
+
+
+class ManifestError(ValueError):
+    """A supplied manifest is not a JSON object this tool can compare."""
 
 
 def sha256_file(path: str | Path) -> str:
@@ -41,7 +46,11 @@ def _serialize_value(value: Any) -> Any:
         return f"<array:{value.elem_type}[{value.length}]>"
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float, str)):
+    if isinstance(value, float):
+        # NaN/Infinity are not RFC 8259 JSON, and NaN != NaN would make an
+        # unchanged model drift from its own manifest.
+        return value if math.isfinite(value) else f"<nonfinite:{value}>"
+    if isinstance(value, (int, str)):
         return value
     return str(value)
 
@@ -97,6 +106,18 @@ def compare_manifest(
     model: GGUFModel, file_sha256: str, manifest: dict[str, Any]
 ) -> list[Finding]:
     """Findings describing how ``model`` drifts from ``manifest``."""
+
+    if not isinstance(manifest, dict):
+        raise ManifestError("manifest must be a JSON object")
+    if not isinstance(manifest.get("file_sha256"), str):
+        raise ManifestError("manifest must contain a string file_sha256")
+    for key in ("metadata", "tensors"):
+        value = manifest.get(key, {})
+        if value is not None and not isinstance(value, dict):
+            raise ManifestError(f"manifest {key} must be an object")
+    if manifest.get("template_sha256") is not None \
+            and not isinstance(manifest["template_sha256"], str):
+        raise ManifestError("manifest template_sha256 must be a string or null")
 
     findings: list[Finding] = []
 

@@ -2,8 +2,12 @@
 path and the MCP scan tool, so they run the identical CFG / NRM / DOC / TPL030 audit."""
 
 import json
+import os
+
+import pytest
 
 from c4nary.bundle import BUNDLE_FILES, DEEP_TOK_KEYS, bundle_findings
+from c4nary.gguf_scan import _bundle_reader
 from c4nary.parser import GGUFModel, parse_gguf
 
 from _ggufgen import write_gguf
@@ -174,3 +178,22 @@ def test_remote_errors_exit_in_the_tool_error_band(tmp_path, capsys, monkeypatch
     monkeypatch.setattr(remote, "fetch_remote_model", boom, raising=False)
     assert cli.main(["scan", "org/repo", "--remote"]) > 2
     assert "no .gguf file found" in capsys.readouterr().err
+
+
+def test_gguf_bundle_reader_refuses_an_out_of_root_link(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    model = root / "m.gguf"
+    model.write_bytes(b"")
+    secret = tmp_path / "secret.md"
+    secret.write_text("out-of-tree bytes", encoding="utf-8")
+    try:
+        os.symlink(secret, root / "README.md")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"OS symlinks unavailable: {exc}")
+
+    result = _bundle_reader(str(model), remote=False)("README.md")
+
+    assert result is not None
+    assert result.skipped and "outside the GGUF directory" in result.skipped
+    assert "out-of-tree bytes" not in result.text

@@ -76,8 +76,11 @@ class Baseline:
 
 
 def _read_object(path: str | os.PathLike[str], label: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as fh:
-        value = json.load(fh)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            value = json.load(fh)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PolicyError(f"{label} is not valid UTF-8 JSON: {exc}") from None
     if not isinstance(value, dict):
         raise PolicyError(f"{label} must be a JSON object")
     return value

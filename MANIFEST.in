@@ -9,11 +9,12 @@ include tools/release_gate_scan.py
 include tools/template_fail_gate.py
 
 # PUBLIC docs only -- an explicit whitelist. Do NOT glob docs/*.md: the docs/ dir also
-# holds gitignored INTERNAL red-team / planning docs (ORACLE-PLAN, TOKENIZER-ORACLE-PLAN,
-# ROADMAP, SESSION-HANDOFF, RECALIBRATION-PLAN, V2-VALIDATION-LEDGER, V3-SCOPE) that must
-# never ship in an sdist (MANIFEST reads the working tree, not git).
+# holds gitignored internal planning, scope, and build notes that must never ship in an
+# sdist (MANIFEST reads the working tree, not git).
 include docs/FINDINGS.md
+include docs/NAMING.md
 include docs/PROOF.md
+include docs/REFERENCE.md
 include docs/THREAT-MODEL.md
 include docs/VALIDATION.md
 include docs/corpus-v0.2.2-template-gate-summary.json

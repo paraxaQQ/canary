@@ -102,6 +102,16 @@
   `unparseable`. Symlink escapes still emit `REP001` and are `skipped`, never
   `absent`; `repo.links` behavior is unchanged.
 
+- Add the **standalone Jinja template target**: `canary scan chat_template.jinja`
+  (auto for `.jinja` / `.jinja2` / `.j2`, or `--as template`). It reads one local
+  file, hashes it, runs the existing `TPL` family, and reports `template.source`,
+  `template.encoding` (only when invalid UTF-8 was replaced), and
+  `chat_templates`; `metadata`, `tokenizer`, `structure`, and `manifest` are
+  `absent`. No new rules, no `TPL101`, no GGUF or repository anchor. This covers
+  the separate template file used by Docker Model Runner, llamafile, textgen,
+  vLLM, and TGI. `--remote`, `--bundle`, `--gguf-file`, and `--manifest` are
+  rejected; `--deep-tokenizer` is a note.
+
 ### Ollama Modelfile target
 - Add the **local Modelfile target**: `canary scan .\Modelfile` (a file named
   `Modelfile`, a `*.Modelfile`, or a file whose first directive is `FROM`) and
@@ -164,8 +174,8 @@
   false-positive findings; the one broken upstream template produces `GOT000` at
   the same line and message as Go's parser. A 600-case differential fuzz against
   Go's parser produced 0 false `GOT000` on templates Go accepts; the parser
-  intentionally over-accepts undefined function/variable names. Full suite: 710
-  tests.
+  intentionally over-accepts undefined function/variable names. Full suite at
+  that band: 710 tests.
 
 ### Detection
 - Extend the TPL023 structural shape set with two target-free forms, each requiring
@@ -178,17 +188,98 @@
   lexicons are unchanged, and the existing shape is still matched first so findings
   already detected by 0.3.1 keep their detail text.
 
+### Reporting
+- MCP `scan` now auto-classifies a target when `target_type` is omitted, matching
+  the CLI for repositories, Ollama Modelfiles, and standalone templates. A local
+  template or `ollama://` reference with `remote=True` is rejected before any
+  network call.
+- The MCP scan payload now matches the CLI JSON fields, including `verdict`,
+  `artifacts`, and `summary.suppressed`, and carries `notes` for surfaces that
+  were not examined. MCP mirrors the CLI's `bundle`/`deep_tokenizer` notes for
+  targets where those flags do nothing.
+- A malformed manifest is a `ManifestError` instead of an `AttributeError`: the
+  CLI exits 3 and MCP returns a clear tool error. This covers a missing
+  `file_sha256`, wrong-shaped `metadata`/`tensors`, and non-UTF-8 JSON.
+- CLI `--gguf-file` and `--file` now reject different filenames instead of
+  silently taking the last one, and reject either flag without `--remote`; MCP
+  already rejected the ambiguity. `--remote --manifest` is now an error instead
+  of an ignored flag.
+- `--ollama` combined with a different `--as` target is an error instead of
+  silently letting `--as` win.
+- The MCP server no longer requires `mcp.types.Icon`, so the declared
+  `mcp>=1.2,<2` range can build a server without an icon.
+- The MCP `scan` schema now constrains `target_type` to the four registered target
+  names instead of an unconstrained string.
+- GGUF parse/fetch, bundle reads, policy, and coverage move into
+  `c4nary/gguf_scan.py`, so the CLI and MCP GGUF path share one implementation.
+- Collapse exact repeat findings (same `rule_id`, artifact, `subject`, and `detail`)
+  above 100 occurrences into one row. The row keeps the first location, records
+  `occurrences` and `last_line`, and appends `This repeats N times
+  (lines A-B).` to the detail. Repeats on one line are counted as well. Ordinary
+  templates and the 19-case baseline are unchanged because the threshold is 100.
+  Because the row fingerprints at its first location, one baseline entry
+  suppresses the whole repeated group.
+- TPL021 is excluded from repeat collapsing and deduplication. Its detail is
+  constant and its subject names only the trigger, not the injected branch body,
+  so merging could hide distinct payloads behind one baseline fingerprint.
+- `analyze_embedded_template` applies the same deduplication and collapsing, so a
+  repeated template parked in GGUF metadata cannot fail the report budget.
+- JSON findings gain `occurrences` and `last_line`; SARIF results gain the same
+  values under `properties`, and a grouped result sets `region.endLine`. These are
+  additive fields; every other byte of JSON and SARIF output is unchanged.
+- JSON and SARIF use a byte-counting stream. The CLI spools the report and copies
+  it to stdout only after it succeeds, so a budget failure emits no partial
+  document. Human output and `diff` use the same spooled path.
+
+### Hardening
+- A report with more than 10,000 findings or more than 16 MiB fails closed with
+  `ReportBudgetError`: the CLI prints `c4nary: error: ...` and exits 3, and MCP
+  returns a tool error. The caps apply to JSON, SARIF, human output, `diff`, and
+  MCP payloads. Baseline-suppressed findings count too. A crafted GGUF or
+  repository that amplifies the report can no longer produce a partial scan or a
+  multi-gigabyte document.
+- `write_json`/`write_sarif` preflight the byte budget before touching the target,
+  so a direct caller's file is not left with a partial document. A closed stdout
+  is reported as a tool error (exit 3), not an uncaught `ValueError`.
+- A template-suffixed file is always audited as a template. A first-line `FROM`
+  no longer reclassifies a `.jinja` payload as a Modelfile, which previously
+  scanned the `FROM` value as data and could return a clean exit for a
+  FAIL-level template. Use `--as ollama` for a Modelfile with a template suffix.
+- Bound attacker-controlled tensor and location integers. `MET010` and the
+  finding line parser no longer call `int()` on unbounded digit strings or
+  allocate a range from an absurd layer index; a huge index is a bounded
+  finding instead of a `ValueError`/`MemoryError` crash.
+- Policy, baseline, and manifest sidecars reject non-UTF-8 and wrong-shaped
+  JSON as a clean error (exit 3) instead of a traceback (exit 1).
+- Repository coverage reports `skipped`/`partial` for a template that matched a
+  vetted reference, matching the GGUF path's claim.
+- A local `--bundle` read refuses a symlink whose target leaves the GGUF
+  directory, like the repository target's containment check.
+- Non-finite metadata floats are serialized as stable strings, so manifests are
+  RFC 8259 JSON and an unchanged model does not drift from its own manifest.
+- A manifest without `file_sha256` is refused instead of reporting
+  `manifest=examined` without comparing anything.
+- Metadata rules skip every `tokenizer.chat_template*` key, so a named variant
+  is not analyzed a second time as a generic metadata string.
+- Rule descriptions for TPL003 and TPL032 match the implemented exclusions
+  (bare `system`, `from_json`).
+
 ### Validation
 - On the retained 136,996-template release-gate inventory, TPL023 is unchanged at 127
   records across 52 unique templates -- the new shapes add no corpus findings. The
   conditional artifact reports one TPL023 WARN tagged `chat_template[tool_use]` and no
   FAIL, and the benign control `If tools are available, always use the required JSON
   schema for every response.` stays clean.
+- Full suite at this band: 803 tests. The only semantic change in the 19-case scan
+  baseline is the removal of a duplicate `MET004` listing for a named template
+  variant; `rules_bundle_sha256` changes because rule descriptions changed. The
+  report-guard fields are additive, and human, `diff`, and `hash` output stay
+  byte-identical.
 
 ### Repository
-- Document the release-only `main` branch and the nightly `building` branch in
-  `docs/BUILDING.md`. Nightly artifacts use the existing wheel/sdist release path;
-  no standalone executable is produced.
+- Document the release-only `main` branch and the nightly `building` branch.
+  Nightly artifacts use the existing wheel/sdist release path; no standalone
+  executable is produced.
 
 ## 0.3.1 — 2026-08-07
 

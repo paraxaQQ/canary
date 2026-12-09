@@ -1,9 +1,10 @@
 """MCP server: expose c4nary's auditing over the Model Context Protocol.
 
 A thin wrapper around the same engine the CLI uses, so an MCP-capable agent
-(Claude Desktop / Claude Code / any MCP client) can audit GGUF models and
-repositories as tools. The invariants are unchanged: the tools parse only
-(never render or run a model), are read-only on inputs, and are deterministic.
+(Claude Desktop / Claude Code / any MCP client) can audit GGUF models,
+repositories, Ollama Modelfiles, and standalone Jinja templates as tools. The
+invariants are unchanged: the tools parse only (never render or run a model),
+are read-only on inputs, and are deterministic.
 The single network path is the opt-in ``remote`` flag on ``scan`` -- exactly
 as on the CLI.
 
@@ -22,14 +23,13 @@ Register with an MCP client, e.g. Claude Desktop ``claude_desktop_config.json``:
 
 from __future__ import annotations
 
-import json
-import os
+from typing import Literal
 
 from . import __version__
-from .coverage import Surface, build_scan_coverage
+from .gguf_scan import scan_gguf
+from .ingest import classify_target
 from .integrity import (
     write_manifest,
-    compare_manifest,
     diff_is_empty,
     diff_models,
     model_template_sha256,
@@ -37,40 +37,68 @@ from .integrity import (
 )
 from .parser import parse_gguf
 from .provenance import rules_bundle_sha256
-from .report import FAIL, INFO, WARN, findings_to_dicts, summarize, verdict_line
-from .rules.metadata import analyze_metadata
+from .report import (
+    FAIL, INFO, MAX_REPORT_BYTES, WARN, artifact_rows, check_report_budget,
+    check_report_bytes, findings_to_dicts, summarize, verdict_line,
+)
 from .rules.registry import all_rules
-from .rules.structure import analyze_structure
-from .rules.template import analyze_templates
-from .rules.tokenizer import analyze_tokenizer
-
-_DEEP_TOK_KEYS = frozenset({"tokenizer.ggml.tokens", "tokenizer.ggml.token_type"})
 
 # The published logo, referenced by URL so it is not base64-inlined into the
 # serverInfo of every handshake. Resolves once the asset is pushed to the repo.
 ICON_URL = "https://raw.githubusercontent.com/paraxaQQ/canary/main/assets/canary-logo.png"
 
 SERVER_INSTRUCTIONS = (
-    "c4nary statically audits a GGUF model's embedded Jinja2 chat template, "
-    "metadata, tokenizer, and structure for risk indicators (Jinja2 SSTI / "
-    "sandbox-escape primitives, behavioral 'silent-hijack' shapes, hidden "
-    "characters, and structural tampering). It also audits repository targets -- "
-    "local directories or remote Hugging Face repositories -- over their config, "
-    "tokenizer.json, template sources, model card, and auto_map Python "
-    "(set target_type='repo'), without reading weights. It parses only -- it "
-    "never renders the template or runs the model -- and is read-only and "
-    "deterministic. Findings are heuristic risk indicators, NOT proof that a "
-    "model is safe or malicious; surface them as 'review recommended', not as a "
-    "verdict. It also audits a local Ollama Modelfile (set "
-    "target_type='ollama'); its TEMPLATE is Go text/template, parsed structurally "
-    "(never rendered) and checked by the GOT rules, and the referenced model is "
-    "not read."
+    "c4nary statically audits GGUF models, repositories, Ollama Modelfiles, and "
+    "standalone Jinja templates for risk indicators: Jinja2 SSTI and "
+    "sandbox-escape primitives, behavioral template branches, hidden characters, "
+    "tokenizer and metadata inconsistencies, decode-time config levers, model-card "
+    "injection, and auto_map Python sinks. It exposes scan, diff, hash, and rules. "
+    "It parses only -- it never renders a template or runs a model -- and is "
+    "read-only and deterministic. Findings are heuristic review prompts, not proof "
+    "that a model is safe or malicious; the verdict line is a summary, not proof. "
+    "scan auto-classifies a path when target_type is omitted, and accepts "
+    "'gguf', 'repo', 'ollama', or 'template' explicitly. A Modelfile TEMPLATE is "
+    "Go text/template, parsed structurally and checked by the GOT rules; a "
+    "standalone .jinja/.jinja2/.j2 file is the template target."
 )
 
 
 def _summary(findings: list) -> dict[str, int]:
     counts = summarize(findings)
-    return {"fail": counts[FAIL], "warn": counts[WARN], "info": counts[INFO]}
+    return {
+        "fail": counts[FAIL],
+        "warn": counts[WARN],
+        "info": counts[INFO],
+        "suppressed": sum(finding.suppressed for finding in findings),
+    }
+
+
+def _payload(
+    *,
+    file: str,
+    sha256: str | None,
+    template_sha256: str | None,
+    findings: list,
+    coverage,
+    notes: list[str] | None = None,
+) -> dict:
+    """One scan payload for every MCP target, matching the CLI JSON shape."""
+    check_report_budget(findings)
+    payload = {
+        "file": file,
+        "sha256": sha256,
+        "template_sha256": template_sha256,
+        "findings": findings_to_dicts(findings),
+        "summary": _summary(findings),
+        "verdict": verdict_line(findings),
+        "artifacts": artifact_rows(file=file, sha256=sha256, findings=findings),
+        "notes": coverage.notes() if notes is None else notes,
+        "coverage": coverage.to_dict(),
+        "tool_version": __version__,
+        "rules_bundle_sha256": rules_bundle_sha256(),
+    }
+    check_report_bytes(payload, max_bytes=MAX_REPORT_BYTES)
+    return payload
 
 
 def _run_scan_ollama(path: str, *, deep_tokenizer: bool) -> dict:
@@ -79,38 +107,66 @@ def _run_scan_ollama(path: str, *, deep_tokenizer: bool) -> dict:
 
     modelfile = load_modelfile(path)
     findings, coverage = scan_ollama(modelfile)
-    return {
-        "file": modelfile.display,
-        "sha256": modelfile.sha256,
-        "template_sha256": modelfile.template_sha256,
-        "findings": findings_to_dicts(findings),
-        "summary": _summary(findings),
-        "verdict": verdict_line(findings),
-        "notes": coverage.notes(),
-        "coverage": coverage.to_dict(),
-        "tool_version": __version__,
-        "rules_bundle_sha256": rules_bundle_sha256(),
-    }
+    notes = coverage.notes()
+    if deep_tokenizer:
+        notes.insert(
+            0,
+            "--deep-tokenizer applies to GGUF targets; a Modelfile has no tokenizer "
+            "surface.",
+        )
+    return _payload(
+        file=modelfile.display,
+        sha256=modelfile.sha256,
+        template_sha256=modelfile.template_sha256,
+        findings=findings,
+        coverage=coverage,
+        notes=notes,
+    )
 
 
-def _run_scan_repo(path: str, *, remote: bool, deep_tokenizer: bool) -> dict:
+def _run_scan_template(path: str, *, deep_tokenizer: bool) -> dict:
+    """Standalone Jinja template target through the shared pass."""
+    from .template_file import load_template_file, scan_template
+
+    template_file = load_template_file(path)
+    findings, coverage = scan_template(template_file)
+    notes = coverage.notes()
+    if deep_tokenizer:
+        notes.insert(
+            0,
+            "--deep-tokenizer applies to GGUF targets; a standalone template has no "
+            "tokenizer surface.",
+        )
+    return _payload(
+        file=template_file.display,
+        sha256=template_file.sha256,
+        template_sha256=template_file.template_sha256,
+        findings=findings,
+        coverage=coverage,
+        notes=notes,
+    )
+
+
+def _run_scan_repo(
+    path: str, *, remote: bool, deep_tokenizer: bool, bundle: bool = False,
+) -> dict:
     """Repository target through the shared CLI/MCP pass (``repo.scan_repo``)."""
     from .repo import load_local_repo, load_remote_repo, scan_repo
 
     repo = load_remote_repo(path) if remote else load_local_repo(path)
     findings, coverage = scan_repo(repo, deep=deep_tokenizer)
-    return {
-        "file": repo.display,
-        "sha256": None,
-        "template_sha256": None,
-        "findings": findings_to_dicts(findings),
-        "summary": _summary(findings),
-        "verdict": verdict_line(findings),
-        "notes": coverage.notes(),
-        "coverage": coverage.to_dict(),
-        "tool_version": __version__,
-        "rules_bundle_sha256": rules_bundle_sha256(),
-    }
+    notes = coverage.notes()
+    if bundle:
+        notes.insert(
+            0, "repo bundle surfaces are already read; --bundle is implied.")
+    return _payload(
+        file=repo.display,
+        sha256=None,
+        template_sha256=None,
+        findings=findings,
+        coverage=coverage,
+        notes=notes,
+    )
 
 
 def run_scan(
@@ -120,7 +176,7 @@ def run_scan(
     manifest_path: str | None = None,
     deep_tokenizer: bool = False,
     bundle: bool = False,
-    target_type: str | None = None,
+    target_type: Literal["gguf", "repo", "ollama", "template"] | None = None,
     gguf_filename: str | None = None,
 ) -> dict:
     """Audit a GGUF model or repository target for risk indicators.
@@ -138,7 +194,9 @@ def run_scan(
             direct ``http(s)://`` URL to a ``.gguf``. With ``target_type="repo"``
             it is a local repository directory, or -- with ``remote=True`` -- a
             Hugging Face repo id / ``hf://org/name``. With
-            ``target_type="ollama"`` it is a local ``Modelfile`` path.
+            ``target_type="ollama"`` it is a local ``Modelfile`` path. With
+            ``target_type="template"`` it is a standalone local
+            ``.jinja``/``.jinja2``/``.j2`` chat template.
         remote: If true, range-fetch only the model's GGUF *header* over the
             network (metadata + template + tensor map, never the weights) instead
             of reading a local file. This is the only network-touching option and
@@ -166,28 +224,31 @@ def run_scan(
             never imported or executed -- and run the CFG / NRM / DOC / TPL030 / RMT
             rules over them. Off by default (more fetching). For a repo target the
             bundle surfaces are already the target, so this is implied.
-        target_type: ``None`` / ``"gguf"`` keeps the historical GGUF behavior.
-            ``"repo"`` audits a repo without a GGUF anchor over the same fixed
+        target_type: ``None`` auto-classifies like the CLI: a directory is a
+            repository, a Modelfile is Ollama, a `.jinja`/`.jinja2`/`.j2` file is a
+            template, and anything else is GGUF. ``"gguf"`` forces the historical
+            GGUF behavior. ``"repo"`` audits a repo without a GGUF anchor over the same fixed
             allowlist (configs, tokenizer.json, special-token files, template
             sources, README.md, auto_map Python) and returns the same dict shape,
             with ``sha256`` and ``template_sha256`` null. ``"ollama"`` audits a
             local Modelfile: ``sha256`` is the Modelfile hash,
             ``template_sha256`` is the TEMPLATE hash (null when absent), and the
-            referenced model is not read.
+            referenced model is not read. ``"template"`` audits a standalone
+            Jinja file with the same TPL rules; both hashes are present.
 
     Returns:
-        A dict with ``file``, ``sha256`` (null for remote and repo scans; the
-        Modelfile hash for an Ollama target), ``template_sha256`` (null for a repo
-        target), ``findings`` (sorted,
+        A dict with ``file``, ``sha256`` (null for remote and repo scans; the file
+        hash for an Ollama or template target), ``template_sha256`` (null for a
+        repo target), ``findings`` (sorted,
         deterministic), a ``summary`` count, an honest ``verdict`` line, any
         ``notes`` about skipped checks, a ``coverage`` manifest naming what was
         examined, skipped, absent, truncated or unparseable, plus ``tool_version``
         and ``rules_bundle_sha256`` identifying the ruleset that ran.
     """
-    if target_type not in (None, "gguf", "repo", "ollama"):
+    if target_type not in (None, "gguf", "repo", "ollama", "template"):
         raise ValueError(
             f"unknown target_type {target_type!r}; expected 'gguf', 'repo', "
-            f"'ollama', or None"
+            f"'ollama', 'template', or None"
         )
     if gguf_filename is not None:
         if hf_filename is not None and hf_filename != gguf_filename:
@@ -196,6 +257,8 @@ def run_scan(
                 "gguf_filename"
             )
         hf_filename = gguf_filename
+    if target_type is None:
+        target_type = classify_target(path, remote=remote)
     if target_type == "repo":
         if manifest_path:
             raise ValueError(
@@ -207,7 +270,8 @@ def run_scan(
                 "gguf_filename names a single GGUF and has no meaning for a "
                 "repository target"
             )
-        return _run_scan_repo(path, remote=remote, deep_tokenizer=deep_tokenizer)
+        return _run_scan_repo(
+            path, remote=remote, deep_tokenizer=deep_tokenizer, bundle=bundle)
     if target_type == "ollama":
         if remote:
             raise ValueError(
@@ -230,90 +294,44 @@ def run_scan(
                 "Ollama Modelfile target"
             )
         return _run_scan_ollama(path, deep_tokenizer=deep_tokenizer)
-
-    materialize = _DEEP_TOK_KEYS if (deep_tokenizer or bundle) else None
-    if remote:
-        from .remote import fetch_remote_model
-
-        model, display = fetch_remote_model(path, hf_filename, materialize=materialize)
-        file_sha = None
-        template_findings = analyze_templates(model)
-        findings = (
-            template_findings
-            + analyze_metadata(model)
-            + analyze_tokenizer(model, deep=deep_tokenizer)
-        )
-    else:
-        model = parse_gguf(path, materialize=materialize)
-        display = model.path
-        file_sha = sha256_file(path)
-        template_findings = analyze_templates(model)
-        findings = (
-            template_findings
-            + analyze_metadata(model)
-            + analyze_tokenizer(model, deep=deep_tokenizer)
-            + analyze_structure(model)
-        )
+    if target_type == "template":
+        if remote:
+            raise ValueError(
+                "remote is the Hugging Face path and is not supported for a "
+                "standalone Jinja template target"
+            )
         if manifest_path:
-            with open(manifest_path, encoding="utf-8") as fh:
-                manifest = json.load(fh)
-            findings += compare_manifest(model, file_sha, manifest)
+            raise ValueError(
+                "manifest_path compares a single GGUF and is not supported for a "
+                "Jinja template target"
+            )
+        if hf_filename:
+            raise ValueError(
+                "gguf_filename names a single GGUF and has no meaning for a "
+                "Jinja template target"
+            )
+        if bundle:
+            raise ValueError(
+                "bundle is a GGUF/repository surface and has no meaning for a "
+                "standalone Jinja template target"
+            )
+        return _run_scan_template(path, deep_tokenizer=deep_tokenizer)
 
-    bundle_surfaces: list[Surface] = []
-    if bundle:
-        from .bundle import ReadResult, _safe_bundle_name, bundle_findings
-
-        def _bundle_read(
-            name: str,
-            max_bytes: int = 1 << 20,
-            *,
-            python_only: bool = False,
-        ) -> "ReadResult | None":
-            if python_only:
-                name = _safe_bundle_name(name)
-            if remote:
-                from .remote import fetch_repo_text
-                return fetch_repo_text(
-                    path,
-                    name,
-                    max_bytes=max_bytes,
-                    python_only=python_only,
-                )
-            sib = os.path.join(os.path.dirname(os.path.abspath(path)), name)
-            if os.path.isfile(sib):
-                with open(sib, "rb") as fh:
-                    data = fh.read(max_bytes + 1)
-                return ReadResult(
-                    data[:max_bytes].decode("utf-8", errors="replace"),
-                    truncated=len(data) > max_bytes,
-                )
-            return None
-
-        bundle_results, bundle_surfaces = bundle_findings(model, _bundle_read)
-        findings += bundle_results
-
-    coverage = build_scan_coverage(
-        model,
+    result = scan_gguf(
+        path,
         remote=remote,
+        hf_filename=hf_filename,
+        manifest_path=manifest_path,
         deep_tokenizer=deep_tokenizer,
         bundle=bundle,
-        manifest_requested=manifest_path is not None,
-        template_findings=template_findings,
-        bundle_surfaces=bundle_surfaces,
     )
-
-    return {
-        "file": display,
-        "sha256": file_sha,
-        "template_sha256": model_template_sha256(model),
-        "findings": findings_to_dicts(findings),
-        "summary": _summary(findings),
-        "verdict": verdict_line(findings),
-        "notes": coverage.notes(),
-        "coverage": coverage.to_dict(),
-        "tool_version": __version__,
-        "rules_bundle_sha256": rules_bundle_sha256(),
-    }
+    return _payload(
+        file=result.display,
+        sha256=result.file_sha,
+        template_sha256=result.template_sha,
+        findings=result.findings,
+        coverage=result.coverage,
+    )
 
 
 def run_diff(a: str, b: str) -> dict:
@@ -363,7 +381,7 @@ def run_hash(path: str, write_manifest_to: str | None = None) -> dict:
 
 
 def list_rules() -> dict:
-    """List every detection rule c4nary can emit (id, severity, title, description).
+    """List every detection rule c4nary can emit (rule_id, severity, title, description).
 
     Each finding from ``scan`` maps to exactly one of these stable rule ids, so
     this is the legend for interpreting results.
@@ -391,18 +409,23 @@ def build_server():
     """
     try:
         from mcp.server.fastmcp import FastMCP
-        from mcp.types import Icon
     except ImportError as exc:  # pragma: no cover - exercised only without the extra
         raise SystemExit(
             "c4nary's MCP server needs the 'mcp' package "
             "(pip install c4nary[mcp])."
         ) from exc
 
-    server = FastMCP(
-        "c4nary",
-        instructions=SERVER_INSTRUCTIONS,
-        icons=[Icon(src=ICON_URL, mimeType="image/png")],
-    )
+    # mcp.types.Icon arrived in mcp 1.15. The extra supports 1.2+, so omit the
+    # icon rather than failing on an otherwise usable older SDK.
+    try:
+        from mcp.types import Icon
+    except ImportError:
+        Icon = None  # type: ignore[assignment,misc]
+
+    kwargs = {"instructions": SERVER_INSTRUCTIONS}
+    if Icon is not None:
+        kwargs["icons"] = [Icon(src=ICON_URL, mimeType="image/png")]
+    server = FastMCP("c4nary", **kwargs)
     # FastMCP exposes no `version` kwarg; without this the handshake reports the
     # mcp SDK's version as ours. Set it on the underlying low-level server.
     server._mcp_server.version = __version__

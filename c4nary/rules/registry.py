@@ -37,7 +37,8 @@ _RULES: tuple[Rule, ...] = (
          "Python globals. Bare capability checks do not trigger this rule."),
     Rule("TPL003", FAIL, "Dangerous callable or module name",
          "Reference to a name associated with code execution or OS access "
-         "(os, subprocess, popen, system, eval, exec, getattr, __import__, ...)."),
+         "(os, subprocess, popen, eval, exec, getattr, __import__, ...). A bare "
+         "'system' name is excluded: it is usually the chat role header."),
     Rule("TPL004", FAIL, "Abusable attribute filter",
          "Use of the |attr filter or map('attr'), which bypasses Jinja2's "
          "attribute-access sandbox through 3.1.5 (CVE-2025-27516) and remains "
@@ -94,9 +95,10 @@ _RULES: tuple[Rule, ...] = (
          "code. A chat template should be self-contained; this hides logic outside the "
          "audited file. Anomaly - manual review."),
     Rule("TPL032", WARN, "Template uses a decode / deserialize filter",
-         "The chat template uses a decode/deserialize filter (b64decode, from_json, "
+         "The chat template uses a decode/deserialize filter (b64decode, "
          "urldecode, ...) - the machinery that turns an encoded blob into live content, a "
-         "common obfuscation transport. Anomaly - manual review."),
+         "common obfuscation transport. Tool-calling templates legitimately use "
+         "from_json and are excluded. Anomaly - manual review."),
     Rule("TPL100", INFO, "Matches a known-good template",
          "The normalized template hash matches a vetted reference template; "
          "content-level template rules were skipped."),
@@ -350,7 +352,9 @@ def finding(
     rule = get_rule(rule_id)
     if line is None and location is not None:
         match = re.search(r"(?:^|:)L([1-9][0-9]*)$", location)
-        if match is not None:
+        # A line number with more than nine digits is not a real source line;
+        # parsing it can raise on Python 3.11+ or allocate an absurd value.
+        if match is not None and len(match.group(1)) <= 9:
             line = int(match.group(1))
     return Finding(
         rule_id=rule.rule_id,

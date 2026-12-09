@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -584,3 +585,18 @@ def test_rep001_is_capped_at_twenty() -> None:
     assert len(findings) == MAX_REP001_FINDINGS
     assert {finding.rule_id for finding in findings} == {"REP001"}
     assert {finding.severity for finding in findings} == {"WARN"}
+
+
+def test_vetted_repo_template_reports_skipped_coverage(tmp_path, capsys):
+    known = (
+        Path(__file__).parents[1] / "c4nary" / "known_templates" / "chatml.jinja"
+    )
+    _write(tmp_path, "chat_template.jinja", known.read_text(encoding="utf-8"))
+    _write(tmp_path, "tokenizer.json", {"model": {"vocab": dict(PUBLIC_VOCAB)}})
+
+    _rc, _captured, payload = _scan(capsys, tmp_path)
+    row = _coverage(payload)["chat_templates"]
+
+    assert "TPL100" in {f["rule_id"] for f in payload["findings"]}
+    assert row["state"] == "skipped"
+    assert "vetted reference" in row["reason"]

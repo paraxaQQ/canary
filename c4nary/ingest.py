@@ -19,9 +19,10 @@ from __future__ import annotations
 import os
 from typing import Literal
 
-Target = Literal["gguf", "ollama", "repo"]
-TARGETS: tuple[Target, ...] = ("gguf", "ollama", "repo")
+Target = Literal["gguf", "ollama", "repo", "template"]
+TARGETS: tuple[Target, ...] = ("gguf", "repo", "ollama", "template")
 
+TEMPLATE_SUFFIXES = (".jinja", ".jinja2", ".j2")
 GGUF_MAGIC = b"GGUF"
 OLLAMA_SCHEME = "ollama://"
 
@@ -83,14 +84,20 @@ def classify_target(
         return "ollama"
 
     if remote:
+        # --remote means Hugging Face, but a local template path is still a
+        # template mistake worth naming. Let the template branch reject it.
+        if os.path.isfile(target) and target.lower().endswith(TEMPLATE_SUFFIXES):
+            return "template"
         return "gguf"
 
     if os.path.isdir(target):
         return "repo"
 
-    if os.path.isfile(target) and not _has_gguf_magic(target) \
-            and _looks_like_modelfile(target):
-        return "ollama"
+    if os.path.isfile(target) and not _has_gguf_magic(target):
+        if target.lower().endswith(TEMPLATE_SUFFIXES):
+            return "template"
+        if _looks_like_modelfile(target):
+            return "ollama"
 
     return "gguf"
 

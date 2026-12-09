@@ -31,3 +31,8 @@ def test_emitted_findings_are_all_registered():
         for f in analyze_template(jinja.read_text(encoding="utf-8")):
             rule = get_rule(f.rule_id)          # raises if unregistered
             assert f.severity == rule.severity  # severity cannot drift
+
+
+def test_absurd_line_number_location_does_not_raise():
+    f = finding("TPL001", "detail", location="x:L" + "9" * 5000)
+    assert f.line is None

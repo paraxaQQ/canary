@@ -38,8 +38,8 @@ def analyze_metadata(model: GGUFModel) -> list[Finding]:
 
     for key in sorted(model.metadata):
         value = model.metadata[key]
-        if key == CHAT_TEMPLATE_KEY:
-            continue  # owned by the template rules
+        if key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."):
+            continue  # every variant is owned by the template rules
 
         # Non-standard key namespace.
         if not key.startswith(recognized):
@@ -95,17 +95,39 @@ def _consistency_v2(model: GGUFModel) -> list[Finding]:
     # shard (e.g. "...Layers00-30.gguf") and is left to INT006/INT005, not failed.
     block_count = num("block_count")
     if block_count is not None and not is_shard:
-        idxs = {int(m.group(1)) for t in model.tensors
-                if (m := _BLK_RE.match(t.name))}
-        if idxs:
+        idxs: set[int] = set()
+        huge: str | None = None
+        for tensor in model.tensors:
+            match = _BLK_RE.match(tensor.name)
+            if match is None:
+                continue
+            digits = match.group(1)
+            if len(digits) > 9:
+                huge = huge or tensor.name
+                continue
+            idxs.add(int(digits))
+        if huge is not None:
+            findings.append(finding(
+                "MET010",
+                f"blk layer index in tensor {huge!r} is implausibly large; the "
+                f"tensor map cannot be contiguous with block_count={block_count}.",
+                location=f"{arch}.block_count"))
+        elif idxs:
             top = max(idxs)
-            gaps = sorted(set(range(top + 1)) - idxs)
-            if gaps:
+            if top > 100_000:
                 findings.append(finding(
                     "MET010",
-                    f"blk layer indices are non-contiguous (missing {gaps[:8]} "
-                    f"below layer {top}).",
+                    f"blk layer index {top} is implausibly large for "
+                    f"block_count={block_count}.",
                     location=f"{arch}.block_count"))
+            else:
+                gaps = sorted(set(range(top + 1)) - idxs)
+                if gaps:
+                    findings.append(finding(
+                        "MET010",
+                        f"blk layer indices are non-contiguous (missing {gaps[:8]} "
+                        f"below layer {top}).",
+                        location=f"{arch}.block_count"))
 
     # MET011 - embedding_length vs token_embd shape.
     emb = num("embedding_length")

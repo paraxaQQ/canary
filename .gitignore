@@ -73,16 +73,43 @@ launch/
 v*-changes.md
 RELEASE.md
 
-# Oracle / red-team work-in-progress — private until explicitly cleared to ship
-docs/ORACLE-PLAN.md
-docs/TOKENIZER-ORACLE-PLAN.md
-docs/V3-SCOPE.md
+# Internal planning, scope, and build docs — local only, never publish
+docs/*-SCOPE.md
+docs/BUILDING.md
+docs/*-PLAN.md
+docs/*-ROADMAP.md
 docs/ROADMAP.md
-docs/V2-VALIDATION-LEDGER.md
-docs/SESSION-HANDOFF.md
-docs/RECALIBRATION-PLAN.md
-docs/V0.3-SCOPE.md
-docs/V0.3-IMPL-REPORT.md
+docs/*-HANDOFF.md
+docs/*-LEDGER.md
+docs/*-IMPL-REPORT.md
+docs/*-NOTES.md
+docs/internal/
+*.local.md
+/.repo-rules.md
+/gguf-audit-spec.md
+
+# Local agent instructions / workspace state
+AGENTS.md
+CLAUDE.md
+.opencode/
+.agents/
+.claude/
+.codex/
+.cursor/
+.continue/
+.aider*
+opencode.json
+
+# Root-level working notes
+/PLAN.md
+/ROADMAP.md
+/TODO.md
+/NOTES.md
+/BACKLOG.md
+/HANDOFF.md
+/SCRATCH.md
+
+# Oracle / red-team work-in-progress — private until explicitly cleared to ship
 tools/oracle/
 runs.jsonl
 escapes.jsonl

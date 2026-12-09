@@ -14,42 +14,48 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 from dataclasses import dataclass
 
 from . import __version__
-from .coverage import Coverage, Surface, build_scan_coverage
+from .coverage import Coverage
+from .gguf_scan import scan_gguf
 from .ingest import TARGETS, classify_target
 from .ollama import OllamaError, load_modelfile, scan_ollama
 from .integrity import (
+    ManifestError,
     write_manifest,
-    compare_manifest,
     diff_is_empty,
     diff_models,
     model_template_sha256,
     sha256_file,
 )
 from .parser import GGUFParseError, parse_gguf
-from .policy import PolicyError, apply_report_policy, load_baseline, load_policy
+from .policy import PolicyError, load_baseline, load_policy
 # RemoteError only; remote.py imports requests lazily, so the offline core stays
 # free of a network dependency (pinned by tests/test_remote.py).
 from .remote import RemoteError
 from .repo import RepoError
 from .provenance import rules_bundle_sha256
+from .template_file import TemplateFileError, load_template_file, scan_template
 from .report import (
     FAIL,
+    MAX_REPORT_BYTES,
+    MAX_REPORT_FINDINGS,
     WARN,
     Finding,
-    render_human,
-    render_json,
+    ReportBudgetError,
+    check_report_budget,
     summarize,
+    write_human,
+    write_json,
+    write_json_payload,
+    write_text_lines,
 )
-from .rules.metadata import analyze_metadata
 from .rules.registry import all_rules
-from .rules.structure import analyze_structure
-from .rules.template import analyze_templates
-from .rules.tokenizer import analyze_tokenizer
-from .sarif import render_sarif
+from .sarif import write_sarif
 
 EXIT_OK = 0
 EXIT_WARN = 1
@@ -80,7 +86,8 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (
         GGUFParseError, OSError, json.JSONDecodeError, PolicyError, RemoteError,
-        RepoError, OllamaError,
+        RepoError, OllamaError, TemplateFileError, ManifestError,
+        ReportBudgetError,
         # Backstop for any recursive walker over attacker-shaped input without its own
         # depth budget. Escaping instead gives CPython's exit 1, which this tool's table
         # defines as "WARN findings present" -- a crash would read as a passing scan.
@@ -108,11 +115,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
 
     sp = sub.add_parser("scan",
-                        help="audit a GGUF model, repository, or Ollama Modelfile")
+                        help="audit a GGUF model, repository, Ollama Modelfile, or "
+                             "Jinja template")
     sp.add_argument("file", help="path to a .gguf file, a repository directory "
-                                 "(--as repo), a local Modelfile (--as ollama), or "
-                                 "(with --remote) a Hugging Face repo id; a GGUF "
-                                 "URL is accepted only for a GGUF target")
+                                 "(--as repo), a local Modelfile (--as ollama), a "
+                                 ".jinja/.jinja2/.j2 template, or (with --remote) "
+                                 "a Hugging Face repo id; a GGUF URL is accepted "
+                                 "only for a GGUF target")
     output = sp.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="emit deterministic JSON")
     output.add_argument("--sarif", action="store_true", help="emit deterministic SARIF 2.1.0")
@@ -123,11 +132,11 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="the target is on Hugging Face: a GGUF header for a GGUF "
                          "target, or the repository's fixed files and safetensors "
                          "headers with --as repo; no weights")
-    sp.add_argument("--gguf-file", dest="hf_filename", metavar="NAME.gguf",
+    sp.add_argument("--gguf-file", dest="gguf_filename", metavar="NAME.gguf",
                     help="with --remote and a GGUF target, the specific .gguf "
                          "filename to fetch")
     # Compatibility alias; omitted from --help.
-    sp.add_argument("--file", dest="hf_filename", help=argparse.SUPPRESS)
+    sp.add_argument("--file", dest="file_alias", help=argparse.SUPPRESS)
     sp.add_argument("--fail-on", choices=("warn", "fail", "none"), default=None,
                     help="exit non-zero threshold (default: policy, then fail)")
     sp.add_argument("--policy", metavar="POLICY.JSON",
@@ -146,7 +155,8 @@ def _build_parser() -> argparse.ArgumentParser:
                          "auto_map custom Python (RMT*; ast only, never executed). "
                          "Repository targets read these by default")
     sp.add_argument("--as", dest="as_type", choices=TARGETS, default=None,
-                    help="target type; a local directory defaults to repo")
+                    help="target type; a local directory defaults to repo, a "
+                         ".jinja/.jinja2/.j2 file to template")
     sp.add_argument("--ollama", action="store_true",
                     help="alias for --as ollama: the target is a local Ollama "
                          "Modelfile; model-store references are not implemented yet")
@@ -172,45 +182,6 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_DEEP_TOK_KEYS = frozenset({"tokenizer.ggml.tokens", "tokenizer.ggml.token_type"})
-
-
-def _scan_bundle(args, model) -> tuple[list, list[Surface]]:
-    """Opt-in repo-bundle audit -- fetch (remote) or read (local sibling) the repo's config /
-    tokenizer.json / special-token / card / divergent-template surfaces and route them through
-    the CFG / NRM / DOC / TPL030 rules. Shared with the MCP scan tool (bundle.bundle_findings)."""
-    from .bundle import ReadResult, _safe_bundle_name
-
-    def _read(
-        name: str,
-        max_bytes: int = 1 << 20,
-        *,
-        python_only: bool = False,
-    ) -> ReadResult | None:
-        if python_only:
-            name = _safe_bundle_name(name)
-        if args.remote:
-            from .remote import fetch_repo_text
-            return fetch_repo_text(
-                args.file,
-                name,
-                max_bytes=max_bytes,
-                python_only=python_only,
-            )
-        path = os.path.join(os.path.dirname(os.path.abspath(args.file)), name)
-        if os.path.isfile(path):
-            with open(path, "rb") as fh:
-                data = fh.read(max_bytes + 1)
-            return ReadResult(
-                data[:max_bytes].decode("utf-8", errors="replace"),
-                truncated=len(data) > max_bytes,
-            )
-        return None
-
-    from .bundle import bundle_findings
-    return bundle_findings(model, _read)
-
-
 @dataclass(frozen=True)
 class _ScanResult:
     findings: list[Finding]
@@ -222,67 +193,26 @@ class _ScanResult:
 
 
 def _scan_gguf(args, policy, baseline) -> _ScanResult:
-    """The GGUF ingest: parse (or range-fetch) a .gguf and run every GGUF rule family.
-
-    RemoteError propagates to ``main``, which prints it in the same form the inline
-    handler used to.
-    """
-    deep = getattr(args, "deep_tokenizer", False)
-    bundle = getattr(args, "bundle", False)
-    materialize = _DEEP_TOK_KEYS if (deep or bundle) else None
-    if args.remote:
-        from .remote import fetch_remote_model
-        model, display = fetch_remote_model(
-            args.file, args.hf_filename, materialize=materialize)
-        file_sha = None
-        template_findings = analyze_templates(model)
-        findings = (
-            template_findings
-            + analyze_metadata(model)
-            + analyze_tokenizer(model, deep=deep)
-        )
-    else:
-        model = parse_gguf(args.file, materialize=materialize)
-        display = model.path
-        file_sha = sha256_file(args.file)
-        template_findings = analyze_templates(model)
-        findings = (
-            template_findings
-            + analyze_metadata(model)
-            + analyze_tokenizer(model, deep=deep)
-            + analyze_structure(model)
-        )
-        if args.manifest:
-            with open(args.manifest, encoding="utf-8") as fh:
-                manifest = json.load(fh)
-            findings += compare_manifest(model, file_sha, manifest)
-
-    bundle_surfaces: list[Surface] = []
-    if bundle:
-        bundle_results, bundle_surfaces = _scan_bundle(args, model)
-        findings += bundle_results
-
-    registered = [finding.severity for finding in findings]
-    findings = apply_report_policy(findings, policy, baseline)
-    suppressed_count = sum(finding.suppressed for finding in findings)
-    retiered_count = sum(
-        before != after.severity for before, after in zip(registered, findings)
-    )
-    coverage = build_scan_coverage(
-        model,
+    """The GGUF ingest: parse (or range-fetch) a .gguf and run every GGUF rule family."""
+    result = scan_gguf(
+        args.file,
         remote=args.remote,
-        deep_tokenizer=deep,
-        bundle=bundle,
-        manifest_requested=bool(args.manifest),
-        baseline_requested=getattr(args, "baseline", None) is not None,
-        suppressed_count=suppressed_count,
+        hf_filename=args.hf_filename,
+        manifest_path=args.manifest,
+        deep_tokenizer=getattr(args, "deep_tokenizer", False),
+        bundle=getattr(args, "bundle", False),
+        policy=policy,
+        baseline=baseline,
         policy_requested=getattr(args, "policy", None) is not None,
-        retiered_count=retiered_count,
-        template_findings=template_findings,
-        bundle_surfaces=bundle_surfaces,
+        baseline_requested=getattr(args, "baseline", None) is not None,
     )
-    return _ScanResult(findings, coverage, display, file_sha,
-                       model_template_sha256(model))
+    return _ScanResult(
+        result.findings,
+        result.coverage,
+        result.display,
+        result.file_sha,
+        result.template_sha,
+    )
 
 
 def _scan_repo(args, policy, baseline) -> _ScanResult:
@@ -318,9 +248,65 @@ def _scan_ollama(args, policy, baseline) -> _ScanResult:
     )
 
 
+def _scan_template(args, policy, baseline) -> _ScanResult:
+    """The standalone Jinja template ingest: read one local file."""
+    template_file = load_template_file(args.file)
+    findings, coverage = scan_template(
+        template_file,
+        policy=policy,
+        baseline=baseline,
+        policy_requested=getattr(args, "policy", None) is not None,
+        baseline_requested=getattr(args, "baseline", None) is not None,
+    )
+    return _ScanResult(
+        findings, coverage, template_file.display, template_file.sha256,
+        template_file.template_sha256, "template",
+    )
+
+
+def _emit_report(writer, /, *, notes: list[str], **kwargs) -> None:
+    """Write a machine report transactionally: spool first, copy only on success.
+
+    A byte-budget failure raises out of ``writer``; the spool is discarded and
+    stdout sees nothing, so a truncated JSON or SARIF document is never emitted.
+    Coverage notes are deferred until the report is known to fit, so a failed
+    render prints only the error.
+    """
+
+    with tempfile.SpooledTemporaryFile(
+        mode="w+", max_size=1 << 20, encoding="utf-8", newline=""
+    ) as spool:
+        writer(spool, **kwargs)
+        for note in notes:
+            print(f"note: {note}", file=sys.stderr)
+        spool.seek(0)
+        try:
+            shutil.copyfileobj(spool, sys.stdout)
+            sys.stdout.write("\n")
+        except ValueError as exc:
+            raise OSError("stdout is closed") from exc
+
+
 def _cmd_scan(args) -> int:
     policy = load_policy(getattr(args, "policy", None))
     baseline = load_baseline(getattr(args, "baseline", None))
+
+    gguf_file = getattr(args, "gguf_filename", None)
+    file_alias = getattr(args, "file_alias", None)
+    if gguf_file and file_alias and gguf_file != file_alias:
+        print("c4nary: error: --gguf-file and --file name different files; pass "
+              "one filename.", file=sys.stderr)
+        return EXIT_ERROR
+    if gguf_file or file_alias:
+        args.hf_filename = gguf_file or file_alias
+    elif not hasattr(args, "hf_filename"):
+        args.hf_filename = None
+
+    if getattr(args, "ollama", False) and getattr(args, "as_type", None) not in (
+            None, "ollama"):
+        print(f"c4nary: error: --ollama conflicts with --as "
+              f"{args.as_type}; pass one target type.", file=sys.stderr)
+        return EXIT_ERROR
 
     target = classify_target(
         args.file,
@@ -350,6 +336,28 @@ def _cmd_scan(args) -> int:
             print("note: --deep-tokenizer applies to GGUF targets; a Modelfile has "
                   "no tokenizer surface.", file=sys.stderr)
         result = _scan_ollama(args, policy, baseline)
+    elif target == "template":
+        if args.remote:
+            print("c4nary: error: --remote means Hugging Face and is not supported "
+                  "for a standalone Jinja template; scan the local file directly.",
+                  file=sys.stderr)
+            return EXIT_ERROR
+        if getattr(args, "hf_filename", None):
+            print("c4nary: error: --gguf-file (--file) names a single GGUF and has "
+                  "no meaning for a Jinja template.", file=sys.stderr)
+            return EXIT_ERROR
+        if getattr(args, "manifest", None):
+            print("c4nary: error: --manifest compares a single GGUF and is not "
+                  "supported for a Jinja template.", file=sys.stderr)
+            return EXIT_ERROR
+        if getattr(args, "bundle", False):
+            print("c4nary: error: --bundle is a GGUF/repository surface and has no "
+                  "meaning for a standalone Jinja template.", file=sys.stderr)
+            return EXIT_ERROR
+        if getattr(args, "deep_tokenizer", False):
+            print("note: --deep-tokenizer applies to GGUF targets; a standalone "
+                  "template has no tokenizer surface.", file=sys.stderr)
+        result = _scan_template(args, policy, baseline)
     elif target == "repo":
         if getattr(args, "hf_filename", None):
             print("c4nary: error: --gguf-file (--file) names a single GGUF and has "
@@ -383,25 +391,51 @@ def _cmd_scan(args) -> int:
                   file=sys.stderr)
         result = _scan_repo(args, policy, baseline)
     else:
+        if getattr(args, "hf_filename", None) and not args.remote:
+            print("c4nary: error: --gguf-file (--file) selects a file inside a "
+                  "remote repository and only applies with --remote.",
+                  file=sys.stderr)
+            return EXIT_ERROR
+        if getattr(args, "manifest", None) and args.remote:
+            print("c4nary: error: --manifest compares a local GGUF and is not "
+                  "supported with --remote.", file=sys.stderr)
+            return EXIT_ERROR
         result = _scan_gguf(args, policy, baseline)
 
     findings, coverage = result.findings, result.coverage
-    for note in coverage.notes():
-        print(f"note: {note}", file=sys.stderr)
+    check_report_budget(findings, max_findings=MAX_REPORT_FINDINGS)
 
     if getattr(args, "sarif", False):
-        print(render_sarif(file=result.display, sha256=result.file_sha,
-                           findings=findings))
+        _emit_report(
+            write_sarif,
+            notes=coverage.notes(),
+            file=result.display,
+            sha256=result.file_sha,
+            findings=findings,
+            max_bytes=MAX_REPORT_BYTES,
+        )
     elif args.json:
-        print(render_json(
-            file=result.display, sha256=result.file_sha,
-            template_sha256=result.template_sha, findings=findings,
-            coverage=coverage))
+        _emit_report(
+            write_json,
+            notes=coverage.notes(),
+            file=result.display,
+            sha256=result.file_sha,
+            template_sha256=result.template_sha,
+            findings=findings,
+            coverage=coverage,
+            max_bytes=MAX_REPORT_BYTES,
+        )
     else:
-        print(render_human(
-            file=result.display, sha256=result.file_sha,
-            template_sha256=result.template_sha, findings=findings,
-            target=result.target))
+        _emit_report(
+            write_human,
+            notes=coverage.notes(),
+            file=result.display,
+            sha256=result.file_sha,
+            template_sha256=result.template_sha,
+            findings=findings,
+            target=result.target,
+            max_bytes=MAX_REPORT_BYTES,
+        )
 
     counts = summarize(findings)
     fail_on = getattr(args, "fail_on", None) or policy.fail_on
@@ -420,9 +454,21 @@ def _cmd_diff(args) -> int:
     diff = diff_models(a, b)
 
     if args.json:
-        print(json.dumps(diff, indent=2, ensure_ascii=True))
+        _emit_report(
+            write_json_payload,
+            notes=[],
+            payload=diff,
+            max_bytes=MAX_REPORT_BYTES,
+        )
     else:
-        print(_render_diff_human(args.a, args.b, diff))
+        _emit_report(
+            write_diff_human,
+            notes=[],
+            path_a=args.a,
+            path_b=args.b,
+            diff=diff,
+            max_bytes=MAX_REPORT_BYTES,
+        )
 
     return EXIT_OK if diff_is_empty(diff) else EXIT_WARN
 
@@ -470,40 +516,53 @@ def _cmd_rules(args) -> int:
     return EXIT_OK
 
 
-def _render_diff_human(path_a: str, path_b: str, diff: dict) -> str:
-    lines = [f"c4nary diff", f"  a: {path_a}", f"  b: {path_b}", ""]
+def _diff_human_lines(path_a: str, path_b: str, diff: dict):
+    yield "c4nary diff"
+    yield f"  a: {path_a}"
+    yield f"  b: {path_b}"
+    yield ""
     if diff_is_empty(diff):
-        lines.append("No structural differences.")
-        return "\n".join(lines) + "\n"
+        yield "No structural differences."
+        return
 
     md = diff["metadata"]
     if md["added"] or md["removed"] or md["changed"]:
-        lines.append("[metadata]")
+        yield "[metadata]"
         for k, v in md["added"].items():
-            lines.append(f"  + {k} = {v!r}")
+            yield f"  + {k} = {v!r}"
         for k, v in md["removed"].items():
-            lines.append(f"  - {k} = {v!r}")
+            yield f"  - {k} = {v!r}"
         for k, v in md["changed"].items():
-            lines.append(f"  ~ {k}: {v['a']!r} -> {v['b']!r}")
-        lines.append("")
+            yield f"  ~ {k}: {v['a']!r} -> {v['b']!r}"
+        yield ""
 
     if diff["template_changed"]:
-        lines.append("[chat_template]")
-        lines.extend("  " + ln for ln in diff["template_diff"])
-        lines.append("")
+        yield "[chat_template]"
+        for line in diff["template_diff"]:
+            yield "  " + line
+        yield ""
 
     td = diff["tensors"]
     if td["added"] or td["removed"] or td["changed"]:
-        lines.append("[tensors]")
+        yield "[tensors]"
         for name in td["added"]:
-            lines.append(f"  + {name}")
+            yield f"  + {name}"
         for name in td["removed"]:
-            lines.append(f"  - {name}")
+            yield f"  - {name}"
         for ch in td["changed"]:
-            lines.append(f"  ~ {ch['name']}: {ch['a']} -> {ch['b']}")
-        lines.append("")
+            yield f"  ~ {ch['name']}: {ch['a']} -> {ch['b']}"
 
-    return "\n".join(lines)
+
+def write_diff_human(
+    fp,
+    *,
+    path_a: str,
+    path_b: str,
+    diff: dict,
+    max_bytes: int = MAX_REPORT_BYTES,
+) -> None:
+    write_text_lines(
+        fp, _diff_human_lines(path_a, path_b, diff), max_bytes=max_bytes)
 
 
 # --------------------------------------------------------------------------- #
@@ -512,7 +571,7 @@ def _render_diff_human(path_a: str, path_b: str, diff: dict) -> str:
 # --------------------------------------------------------------------------- #
 
 _BANNER = (
-    "c4nary - GGUF, repository, and Ollama Modelfile security auditor\n"
+    "c4nary - GGUF, repository, Modelfile, and Jinja template security auditor\n"
     "Flags risk indicators; never renders the template or runs the model.\n"
 )
 
@@ -528,6 +587,7 @@ def interactive() -> int:
         ("6", "Hash a .gguf / write a manifest", _i_hash),
         ("7", "List the detection rules", _i_rules),
         ("8", "Scan a local Ollama Modelfile", _i_scan_ollama),
+        ("9", "Scan a local Jinja template", _i_scan_template),
     ]
     while True:
         print("What would you like to do?")
@@ -539,13 +599,14 @@ def interactive() -> int:
             return EXIT_OK
         action = next((fn for key, _, fn in menu if key == choice), None)
         if action is None:
-            print("  (choose 1-8 or q)\n")
+            print("  (choose 1-9 or q)\n")
             continue
         try:
             action()
         except (
             GGUFParseError, OSError, json.JSONDecodeError,
-            PolicyError, RemoteError, RepoError, OllamaError,
+            PolicyError, RemoteError, RepoError, OllamaError, TemplateFileError,
+            ManifestError, ReportBudgetError,
         ) as exc:
             print(f"  error: {exc}")
         print()
@@ -607,6 +668,12 @@ def _i_scan_ollama() -> None:
     path = _ask("Path to Modelfile:")
     if path:
         _cmd_scan(_scan_args(path, remote=False, as_type="ollama"))
+
+
+def _i_scan_template() -> None:
+    path = _ask("Path to Jinja template:")
+    if path:
+        _cmd_scan(_scan_args(path, remote=False, as_type="template"))
 
 
 def _i_diff() -> None:
