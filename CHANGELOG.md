@@ -230,6 +230,8 @@
 - JSON and SARIF use a byte-counting stream. The CLI spools the report and copies
   it to stdout only after it succeeds, so a budget failure emits no partial
   document. Human output and `diff` use the same spooled path.
+- The CLI shows a spinner on stderr while a scan runs on a terminal. It clears
+  before the report or an error and stays silent when stderr is not a TTY.
 
 ### Hardening
 - A report with more than 10,000 findings or more than 16 MiB fails closed with

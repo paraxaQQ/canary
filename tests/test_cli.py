@@ -1,6 +1,7 @@
 """CLI behaviour: help fallback and the interactive menu."""
 
 import builtins
+import time
 from pathlib import Path
 
 from _ggufgen import write_gguf
@@ -23,6 +24,42 @@ def test_no_args_non_tty_prints_help_not_hang(capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "scan" in out and "diff" in out
+
+
+class _FakeStream:
+    def __init__(self, tty: bool) -> None:
+        self.text = ""
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+    def write(self, text: str) -> None:
+        self.text += text
+
+    def flush(self) -> None:
+        pass
+
+
+def test_spinner_animates_and_clears_on_a_tty(monkeypatch):
+    stream = _FakeStream(tty=True)
+    monkeypatch.setattr(cli.sys, "stderr", stream)
+
+    with cli._spinner("scanning model"):
+        time.sleep(0.15)
+
+    assert "\rscanning model" in stream.text
+    assert stream.text.endswith("\r")
+
+
+def test_spinner_is_silent_without_a_tty(monkeypatch):
+    stream = _FakeStream(tty=False)
+    monkeypatch.setattr(cli.sys, "stderr", stream)
+
+    with cli._spinner("scanning model"):
+        pass
+
+    assert stream.text == ""
 
 
 def test_interactive_rules_then_quit(monkeypatch, capsys):

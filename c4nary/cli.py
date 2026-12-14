@@ -12,11 +12,14 @@ For ``diff``: 0 = structurally identical, 1 = differences found, >2 = error.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import itertools
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 
 from . import __version__
@@ -264,6 +267,54 @@ def _scan_template(args, policy, baseline) -> _ScanResult:
     )
 
 
+_SCAN_LABELS = {
+    "gguf": "GGUF model",
+    "repo": "repository",
+    "ollama": "Modelfile",
+    "template": "template",
+}
+
+
+@contextlib.contextmanager
+def _spinner(label: str):
+    """Show a small progress spinner on a terminal, then clear it."""
+
+    stream = sys.stderr
+    try:
+        enabled = stream is not None and stream.isatty()
+    except (AttributeError, ValueError):
+        enabled = False
+    if not enabled:
+        yield
+        return
+
+    done = threading.Event()
+
+    def animate() -> None:
+        for char in itertools.cycle("|/-\\"):
+            if done.is_set():
+                break
+            try:
+                stream.write(f"\r{label} {char}")
+                stream.flush()
+            except (OSError, ValueError):
+                break
+            done.wait(0.1)
+
+    worker = threading.Thread(target=animate, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        done.set()
+        worker.join(timeout=1.0)
+        try:
+            stream.write("\r" + " " * (len(label) + 2) + "\r")
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+
+
 def _emit_report(writer, /, *, notes: list[str], **kwargs) -> None:
     """Write a machine report transactionally: spool first, copy only on success.
 
@@ -335,7 +386,7 @@ def _cmd_scan(args) -> int:
         if getattr(args, "deep_tokenizer", False):
             print("note: --deep-tokenizer applies to GGUF targets; a Modelfile has "
                   "no tokenizer surface.", file=sys.stderr)
-        result = _scan_ollama(args, policy, baseline)
+        scan = lambda: _scan_ollama(args, policy, baseline)
     elif target == "template":
         if args.remote:
             print("c4nary: error: --remote means Hugging Face and is not supported "
@@ -357,7 +408,7 @@ def _cmd_scan(args) -> int:
         if getattr(args, "deep_tokenizer", False):
             print("note: --deep-tokenizer applies to GGUF targets; a standalone "
                   "template has no tokenizer surface.", file=sys.stderr)
-        result = _scan_template(args, policy, baseline)
+        scan = lambda: _scan_template(args, policy, baseline)
     elif target == "repo":
         if getattr(args, "hf_filename", None):
             print("c4nary: error: --gguf-file (--file) names a single GGUF and has "
@@ -389,7 +440,7 @@ def _cmd_scan(args) -> int:
         if getattr(args, "bundle", False):
             print("note: repo bundle surfaces are already read; --bundle is implied.",
                   file=sys.stderr)
-        result = _scan_repo(args, policy, baseline)
+        scan = lambda: _scan_repo(args, policy, baseline)
     else:
         if getattr(args, "hf_filename", None) and not args.remote:
             print("c4nary: error: --gguf-file (--file) selects a file inside a "
@@ -400,7 +451,13 @@ def _cmd_scan(args) -> int:
             print("c4nary: error: --manifest compares a local GGUF and is not "
                   "supported with --remote.", file=sys.stderr)
             return EXIT_ERROR
-        result = _scan_gguf(args, policy, baseline)
+        scan = lambda: _scan_gguf(args, policy, baseline)
+
+    label = _SCAN_LABELS[target]
+    if args.remote:
+        label = f"remote {label}"
+    with _spinner(f"scanning {label}"):
+        result = scan()
 
     findings, coverage = result.findings, result.coverage
     check_report_budget(findings, max_findings=MAX_REPORT_FINDINGS)

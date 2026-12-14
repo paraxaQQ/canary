@@ -18,6 +18,6 @@ Hard invariants (see the "Hard invariants" section of README.md, the live contra
 It detects *risk indicators*; it does not prove a model is safe or malicious.
 """
 
-__version__ = "0.4.0+building.7"
+__version__ = "0.4.0+building.8"
 
 __all__ = ["__version__"]
