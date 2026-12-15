@@ -279,9 +279,6 @@
   byte-identical.
 
 ### Repository
-- Add `tools/full_corpus_scan.py`: enumerate the full Hugging Face model
-  catalog, record repositories carrying a Modelfile, Jinja template, template
-  JSON, or GGUF, and scan those surfaces with resumable JSONL state.
 - Document the release-only `main` branch and the nightly `building` branch.
   Nightly artifacts use the existing wheel/sdist release path; no standalone
   executable is produced.
