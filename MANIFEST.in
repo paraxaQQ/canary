@@ -6,6 +6,7 @@ recursive-include c4nary/known_templates *.jinja
 recursive-include tests *.py *.jinja *.json
 include tools/evasions.json
 include tools/release_gate_scan.py
+include tools/full_corpus_scan.py
 include tools/template_fail_gate.py
 
 # PUBLIC docs only -- an explicit whitelist. Do NOT glob docs/*.md: the docs/ dir also

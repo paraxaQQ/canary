@@ -272,13 +272,16 @@
   conditional artifact reports one TPL023 WARN tagged `chat_template[tool_use]` and no
   FAIL, and the benign control `If tools are available, always use the required JSON
   schema for every response.` stays clean.
-- Full suite at this band: 803 tests. The only semantic change in the 19-case scan
+- Full suite at this band: 811 tests. The only semantic change in the 19-case scan
   baseline is the removal of a duplicate `MET004` listing for a named template
   variant; `rules_bundle_sha256` changes because rule descriptions changed. The
   report-guard fields are additive, and human, `diff`, and `hash` output stay
   byte-identical.
 
 ### Repository
+- Add `tools/full_corpus_scan.py`: enumerate the full Hugging Face model
+  catalog, record repositories carrying a Modelfile, Jinja template, template
+  JSON, or GGUF, and scan those surfaces with resumable JSONL state.
 - Document the release-only `main` branch and the nightly `building` branch.
   Nightly artifacts use the existing wheel/sdist release path; no standalone
   executable is produced.
