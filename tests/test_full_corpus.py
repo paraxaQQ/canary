@@ -151,8 +151,9 @@ def test_crawl_inventory_saves_candidates_and_resumes(tmp_path, monkeypatch):
 
     first = crawler.crawl_inventory(output, token="", log=log)
     second = crawler.crawl_inventory(output, token="", log=log)
+    items = crawler.read_candidates(output / "candidates.jsonl")
 
-    assert [item["repo"] for item in first] == [
+    assert [item["repo"] for item in items] == [
         "org/with-jinja", "org/with-modelfile"]
-    assert first == second
+    assert first == second == 2
     assert calls == [None, "next-page"]

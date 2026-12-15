@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -372,23 +372,24 @@ def summarize_results(path: Path) -> tuple[set[str], int, int, dict[str, int]]:
     errors = 0
     by_rule: dict[str, int] = {}
     if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except ValueError:
-                continue
-            repo = value.get("repo") if isinstance(value, dict) else None
-            if not isinstance(repo, str):
-                continue
-            processed.add(repo)
-            findings += len(value.get("findings") or [])
-            errors += len(value.get("errors") or [])
-            for finding in value.get("findings") or []:
-                rule = finding.get("rule") if isinstance(finding, dict) else None
-                if isinstance(rule, str):
-                    by_rule[rule] = by_rule.get(rule, 0) + 1
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                repo = value.get("repo") if isinstance(value, dict) else None
+                if not isinstance(repo, str):
+                    continue
+                processed.add(repo)
+                findings += len(value.get("findings") or [])
+                errors += len(value.get("errors") or [])
+                for finding in value.get("findings") or []:
+                    rule = finding.get("rule") if isinstance(finding, dict) else None
+                    if isinstance(rule, str):
+                        by_rule[rule] = by_rule.get(rule, 0) + 1
     return processed, findings, errors, by_rule
 
 
@@ -411,7 +412,7 @@ def crawl_inventory(
     token: str,
     log: Callable[[str], None],
     limit: int = 0,
-) -> list[dict]:
+) -> int:
     candidates_path = output_dir / "candidates.jsonl"
     state_path = output_dir / "inventory_state.json"
     state = load_state(state_path, {
@@ -423,7 +424,7 @@ def crawl_inventory(
     })
     if state.get("complete"):
         log("inventory already complete")
-        return read_candidates(candidates_path)
+        return int(state.get("candidate_repos", 0))
 
     next_url = state.get("next_url")
     visited = set()
@@ -470,13 +471,42 @@ def crawl_inventory(
             log(f"inventory stopped at --limit {limit}")
             break
         next_url = following
-    return read_candidates(candidates_path)
+    return int(state.get("candidate_repos", 0))
+
+
+def iter_candidates(
+    path: Path,
+    *,
+    processed: set[str],
+    seen: set[str],
+    limit: int = 0,
+):
+    yielded = 0
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            repo = item.get("repo")
+            if not isinstance(repo, str) or repo in processed or repo in seen:
+                continue
+            seen.add(repo)
+            yield item
+            yielded += 1
+            if limit and yielded >= limit:
+                return
 
 
 def scan_candidates(
     output_dir: Path,
-    candidates: list[dict],
     *,
+    candidates_path: Path,
+    candidate_count: int,
     token: str,
     workers: int,
     requests_per_second: float,
@@ -488,64 +518,83 @@ def scan_candidates(
     state_path = output_dir / "scan_state.json"
     processed, total_findings, total_errors, by_rule = summarize_results(
         results_path)
-    remaining = [
-        item for item in candidates if item["repo"] not in processed
-    ]
-    if limit:
-        remaining = remaining[:limit]
     limiter = RequestRateLimiter(requests_per_second)
     state = {
         "processed_repos": len(processed),
-        "candidate_repos": len(candidates),
+        "candidate_repos": candidate_count,
         "findings": total_findings,
         "errors": total_errors,
         "by_rule": by_rule,
         "complete": False,
     }
-    if not remaining:
-        state["complete"] = len(processed) >= len(candidates)
-        atomic_json(state_path, state)
-        log("scan already complete")
-        return state
-
-    log(
-        f"scan start candidates={len(candidates)} processed={len(processed)} "
-        f"remaining={len(remaining)}"
+    stream = iter_candidates(
+        candidates_path,
+        processed=processed,
+        seen=set(),
+        limit=limit,
     )
+    log(
+        f"scan start candidates={candidate_count} processed={len(processed)}"
+    )
+
+    exhausted = False
+    since_checkpoint = 0
+
+    def submit_next(pool: ThreadPoolExecutor, pending: dict) -> bool:
+        nonlocal exhausted
+        try:
+            item = next(stream)
+        except StopIteration:
+            exhausted = True
+            return False
+        future = pool.submit(
+            scan_candidate,
+            item,
+            token=token,
+            limiter=limiter,
+            max_text_bytes=max_text_bytes,
+        )
+        pending[future] = item["repo"]
+        return True
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(
-                scan_candidate,
-                item,
-                token=token,
-                limiter=limiter,
-                max_text_bytes=max_text_bytes,
-            ): item["repo"]
-            for item in remaining
-        }
-        for future in as_completed(futures):
-            result = future.result()
-            append_jsonl(results_path, result)
-            processed.add(result["repo"])
-            state["processed_repos"] = len(processed)
-            state["findings"] = int(state.get("findings", 0)) + len(result["findings"])
-            state["errors"] = int(state.get("errors", 0)) + len(result["errors"])
-            by_rule = state.setdefault("by_rule", {})
-            for finding in result["findings"]:
-                rule = finding["rule"]
-                by_rule[rule] = int(by_rule.get(rule, 0)) + 1
-            if len(processed) % 100 == 0:
-                atomic_json(state_path, state)
-                log(
-                    f"checkpoint processed={len(processed)}/{len(candidates)} "
-                    f"findings={state['findings']} errors={state['errors']}"
+        pending: dict = {}
+        for _ in range(max(1, workers * 2)):
+            if not submit_next(pool, pending):
+                break
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                pending.pop(future, None)
+                result = future.result()
+                append_jsonl(results_path, result)
+                processed.add(result["repo"])
+                state["processed_repos"] = len(processed)
+                state["findings"] = (
+                    int(state.get("findings", 0)) + len(result["findings"])
                 )
-    state["complete"] = len(processed) >= len(candidates)
+                state["errors"] = (
+                    int(state.get("errors", 0)) + len(result["errors"])
+                )
+                by_rule = state.setdefault("by_rule", {})
+                for finding in result["findings"]:
+                    rule = finding["rule"]
+                    by_rule[rule] = int(by_rule.get(rule, 0)) + 1
+                since_checkpoint += 1
+                if since_checkpoint >= 100:
+                    since_checkpoint = 0
+                    atomic_json(state_path, state)
+                    log(
+                        f"checkpoint processed={len(processed)}/{candidate_count} "
+                        f"findings={state['findings']} errors={state['errors']}"
+                    )
+                submit_next(pool, pending)
+    state["complete"] = bool(exhausted and not limit)
     state["completed_at"] = utc_now() if state["complete"] else None
     atomic_json(state_path, state)
     log(
         f"FINAL complete={state['complete']} processed={state['processed_repos']}/"
-        f"{len(candidates)} findings={state['findings']} errors={state['errors']}"
+        f"{candidate_count} findings={state['findings']} errors={state['errors']}"
     )
     return state
 
@@ -572,18 +621,19 @@ def main() -> int:
     else:
         log("HF_TOKEN loaded")
 
-    candidates = crawl_inventory(
+    candidate_count = crawl_inventory(
         args.output_dir,
         token=token,
         log=log,
         limit=args.limit if args.limit else 0,
     )
-    log(f"candidates={len(candidates)}")
+    log(f"candidates={candidate_count}")
     if args.crawl_only:
         return 0
     state = scan_candidates(
         args.output_dir,
-        candidates,
+        candidates_path=args.output_dir / "candidates.jsonl",
+        candidate_count=candidate_count,
         token=token,
         workers=args.workers,
         requests_per_second=args.requests_per_second,
