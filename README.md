@@ -4,7 +4,11 @@
 
 # c4nary
 
-
+> **Release status:** `0.4.0` is in nightly development on the `building` branch
+> and is not yet released. It is pending the full Hugging Face repository crawl
+> and red-team validation. Stable `v0.3.1` remains the current release, and
+> `pip install c4nary` installs that version. Nightly builds are GitHub
+> prereleases and are not uploaded to PyPI.
 
 A copy of this repository at github.com/ushi7445/canary (and its linked page ushi7445.github.io) is malware. It reuses this project's code, history, and validation numbers to look legitimate, but:
 
@@ -477,4 +481,7 @@ Static GGUF auditing has a hard boundary:
 
 ## License
 
-MIT.
+The repository is licensed under the MIT + NO CLAUDE License 1.0
+(`LicenseRef-MITNC-1.0`). It is source-available, not OSI-approved open source.
+Published releases `v0.3.1` and earlier remain under the MIT License. See
+[LICENSE](LICENSE).

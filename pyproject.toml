@@ -8,7 +8,7 @@ version = "0.3.1"
 description = "Deterministic, read-only static auditor for GGUF chat templates, tokenizer metadata, model cards, configuration, and structural consistency."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Actual Intelligence LLC" }]
 keywords = ["gguf", "security", "backdoor", "ssti", "jinja2", "chat-template",
