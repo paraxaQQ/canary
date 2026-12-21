@@ -8,7 +8,7 @@ version = "0.4.0+building.8"
 description = "Deterministic, read-only static auditor for GGUF models, repositories, Ollama Modelfiles, and Jinja templates: chat templates, tokenizer metadata, model cards, configuration, and structural consistency."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Actual Intelligence LLC" }]
 keywords = ["gguf", "ollama", "security", "backdoor", "ssti", "jinja2",

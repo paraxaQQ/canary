@@ -4,6 +4,12 @@
 
 # c4nary
 
+> **Release status:** `0.4.0` is in nightly development on the `building` branch
+> and is not yet released. It is pending the full Hugging Face repository crawl
+> and red-team validation. Stable `v0.3.1` remains the current release, and
+> `pip install c4nary` installs that version. Nightly builds are GitHub
+> prereleases and are not uploaded to PyPI.
+
 `canary` is a deterministic, offline, read-only static auditor for:
 
 - **GGUF** model files, local or remote header
@@ -124,7 +130,8 @@ for remote scans. `requests` is an optional dependency used only here.
 
 ## MCP server
 
-The optional MCP server exposes `scan`, `diff`, `hash`, and `rules` over stdio:
+The optional MCP server exposes `scan`, `diff`, `hash`, and `rules` over stdio
+for any MCP-capable LLM client:
 
 ```sh
 pip install "c4nary[mcp]"
@@ -132,17 +139,17 @@ c4nary-mcp
 # or: python -m c4nary.mcp_server
 ```
 
-Register it with an MCP client:
+Register it with your MCP client:
 
 ```json
 { "mcpServers": { "c4nary": { "command": "c4nary-mcp" } } }
 ```
 
-Claude Code: `claude mcp add c4nary -- c4nary-mcp`. `scan` accepts `target_type`
-`"gguf"`, `"repo"`, `"ollama"`, or `"template"`, and auto-classifies like the CLI
-when it is omitted. It also accepts the CLI's `remote`, `bundle`,
-`gguf_filename`, and `manifest_path` options where they apply. Policy and
-baseline files are CLI-only. Details: [docs/REFERENCE.md](docs/REFERENCE.md).
+`scan` accepts `target_type` `"gguf"`, `"repo"`, `"ollama"`, or `"template"`,
+and auto-classifies like the CLI when it is omitted. It also accepts the CLI's
+`remote`, `bundle`, `gguf_filename`, and `manifest_path` options where they
+apply. Policy and baseline files are CLI-only.
+Details: [docs/REFERENCE.md](docs/REFERENCE.md).
 
 ## Validation
 
@@ -215,4 +222,7 @@ The historical impersonation notice is recorded there.
 
 ## License
 
-MIT.
+The repository is licensed under the MIT + NO CLAUDE License 1.0
+(`LicenseRef-MITNC-1.0`). It is source-available, not OSI-approved open source.
+Published releases `v0.3.1` and earlier remain under the MIT License. See
+[LICENSE](LICENSE).

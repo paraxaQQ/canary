@@ -1,10 +1,9 @@
 """MCP server: expose c4nary's auditing over the Model Context Protocol.
 
-A thin wrapper around the same engine the CLI uses, so an MCP-capable agent
-(Claude Desktop / Claude Code / any MCP client) can audit GGUF models,
-repositories, Ollama Modelfiles, and standalone Jinja templates as tools. The
-invariants are unchanged: the tools parse only (never render or run a model),
-are read-only on inputs, and are deterministic.
+A thin wrapper around the same engine the CLI uses, so any MCP-capable LLM
+client can audit GGUF models, repositories, Ollama Modelfiles, and standalone
+Jinja templates as tools. The invariants are unchanged: the tools parse only
+(never render or run a model), are read-only on inputs, and are deterministic.
 The single network path is the opt-in ``remote`` flag on ``scan`` -- exactly
 as on the CLI.
 
@@ -16,7 +15,7 @@ Run it (stdio transport):
 
     python -m c4nary.mcp_server      # or the `c4nary-mcp` console script
 
-Register with an MCP client, e.g. Claude Desktop ``claude_desktop_config.json``:
+Register with your MCP client:
 
     {"mcpServers": {"c4nary": {"command": "c4nary-mcp"}}}
 """

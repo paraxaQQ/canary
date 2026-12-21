@@ -226,13 +226,11 @@ c4nary-mcp
 # or: python -m c4nary.mcp_server
 ```
 
-Register it with an MCP client:
+Register it with your MCP client:
 
 ```json
 { "mcpServers": { "c4nary": { "command": "c4nary-mcp" } } }
 ```
-
-Claude Code: `claude mcp add c4nary -- c4nary-mcp`.
 
 `scan` accepts `target_type` values `"gguf"`, `"repo"`, `"ollama"`, and
 `"template"`, plus the same `remote`, `bundle`, `gguf_filename`, and
